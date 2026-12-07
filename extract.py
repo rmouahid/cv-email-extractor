@@ -6,10 +6,12 @@ import sys
 import tempfile
 from email import policy
 from email.parser import BytesParser
+from html.parser import HTMLParser
 from pathlib import Path
 
 ROOT = Path(__file__).parent
 MODEL = "claude-opus-5-5"
+TIMEOUT = 120  # seconds per email
 FIELDS = ["name", "phone", "role", "visa_status"]
 
 PROMPT = """Extract the job candidate's details from the email you are given.
@@ -33,10 +35,52 @@ SCHEMA = {
 }
 
 
+class HTMLText(HTMLParser):
+    """Collect the visible text of an HTML email."""
+    INLINE = {"a", "b", "em", "font", "i", "span", "strong", "u"}
+    HIDDEN = {"script", "style", "title"}
+
+    def __init__(self):
+        super().__init__()
+        self.text = ""
+        self.hidden = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.HIDDEN:
+            self.hidden = True
+        elif tag not in self.INLINE:
+            self.text += "\n"
+
+    def handle_endtag(self, tag):
+        if tag in self.HIDDEN:
+            self.hidden = False
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.text += data
+
+
+def html_to_text(html):
+    parser = HTMLText()
+    parser.feed(html)
+    parser.close()
+    return parser.text
+
+
 def read_email(path):
+    """Return the email's text and whether it has attachments, which are not read."""
     message = BytesParser(policy=policy.default).parsebytes(path.read_bytes())
-    body = message.get_body(preferencelist=("plain",)).get_content()
-    return f"From: {message['From']}\nSubject: {message['Subject']}\n\n{body}"
+    part = message.get_body(preferencelist=("plain", "html"))
+    body = part.get_content() if part else ""
+    if part and part.get_content_subtype() == "html":
+        body = html_to_text(body)
+    # Images count only if attached explicitly: others are usually logos.
+    has_attachment = any(
+        p.is_attachment() or p.get_content_maintype() not in ("text", "image", "multipart")
+        for p in message.walk()
+    )
+    text = f"From: {message['From']}\nSubject: {message['Subject']}\n\n{body}"
+    return text, has_attachment
 
 
 def ask_claude(text):
@@ -49,14 +93,15 @@ def ask_claude(text):
     ]
     with tempfile.TemporaryDirectory() as folder:
         result = subprocess.run(
-            command, input=text, capture_output=True, text=True, cwd=folder
+            command, input=text, capture_output=True, text=True, cwd=folder,
+            timeout=TIMEOUT,
         )
     if result.returncode != 0:
-        sys.exit(f"Claude call failed: {result.stdout or result.stderr}")
+        raise RuntimeError(f"Claude call failed: {result.stdout or result.stderr}")
     return json.loads(result.stdout)["structured_output"]
 
 
-def to_cell(values, text):
+def to_cell(values, text, has_attachment):
     """Join the values, marking any that are not written in the email."""
     source = " ".join(text.split()).lower()
     cells = []
@@ -64,22 +109,38 @@ def to_cell(values, text):
         value = " ".join(value.split())
         found = value and value.lower() in source
         cells.append(value if found else f"UNVERIFIED: {value}")
-    return " / ".join(cells) or "Not stated"
+    missing = "Not stated (attachment not read)" if has_attachment else "Not stated"
+    return " / ".join(cells) or missing
+
+
+def extract_row(path):
+    text, has_attachment = read_email(path)
+    answer = ask_claude(text)
+    return [to_cell(answer[field], text, has_attachment) for field in FIELDS]
 
 
 def main():
     header = [field.replace("_", " ") for field in FIELDS]
     rows = []
-    for path in sorted((ROOT / "samples").glob("*.eml")):
-        text = read_email(path)
-        answer = ask_claude(text)
-        rows.append([to_cell(answer[field], text) for field in FIELDS])
-
+    failed = False
     with open(ROOT / "output.csv", "w", newline="", encoding="utf-8") as file:
-        csv.writer(file, lineterminator="\n").writerows([header, *rows])
+        writer = csv.writer(file, lineterminator="\n")
+        writer.writerow(header)
+        for path in sorted((ROOT / "samples").glob("*.eml")):
+            try:
+                row = extract_row(path)
+            except Exception as error:  # one bad email must not stop the others
+                print(f"{path.name}: {error!r}", file=sys.stderr)
+                row = [f"ERROR: {path.name}"] + ["ERROR"] * (len(FIELDS) - 1)
+                failed = True
+            writer.writerow(row)
+            file.flush()  # keep finished rows if the script is interrupted
+            rows.append(row)
 
     for row in [header, ["---"] * len(header), *rows]:
         print("| " + " | ".join(row) + " |")
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
