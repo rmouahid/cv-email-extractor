@@ -4,6 +4,7 @@ import csv
 import io
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from email.message import EmailMessage
@@ -111,6 +112,34 @@ class ExtractTest(unittest.TestCase):
                 patch.object(extract, "TIMEOUT", 0.2, create=True):
             with self.assertRaises(subprocess.TimeoutExpired):
                 extract.ask_claude("hello")
+
+    def test_email_cannot_mention_a_local_file(self):
+        """The CLI replaces @path with the file's contents, even without tools."""
+        fake = self.root / "claude"
+        fake.write_text(
+            f"#!{sys.executable}\nimport json, sys\n"
+            "print(json.dumps({'structured_output': sys.stdin.read()}))\n"
+        )
+        fake.chmod(0o755)
+        path = f"{self.root}{os.pathsep}{os.environ['PATH']}"
+        with patch.dict(os.environ, PATH=path):
+            sent = extract.ask_claude("ana@example.com, CV: @/etc/passwd")
+        self.assertEqual(sent, "ana(at)example.com, CV: (at)/etc/passwd")
+
+    def test_formula_is_neutralised_in_the_csv(self):
+        self.add("a.eml", make_email('=HYPERLINK("http://x.example") +cmd'))
+        _, rows = self.run_main(lambda text: {
+            **EMPTY, "name": ['=HYPERLINK("http://x.example")'], "role": ["+cmd"]
+        })
+        self.assertEqual(rows[0][0], '\'=HYPERLINK("http://x.example")')
+        self.assertEqual(rows[0][2], "'+cmd")
+
+    def test_phone_numbers_keep_their_plus_sign(self):
+        self.add("a.eml", make_email("+44 7700 900123 or +33 6 39 98 12 34"))
+        _, rows = self.run_main(lambda text: {
+            **EMPTY, "phone": ["+44 7700 900123", "+33 6 39 98 12 34"]
+        })
+        self.assertEqual(rows[0][1], "+44 7700 900123 / +33 6 39 98 12 34")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 """Read the CV emails in samples/ and output name, phone, role and visa status."""
 import csv
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -91,6 +92,8 @@ def ask_claude(text):
         "--system-prompt", PROMPT,
         "--output-format", "json", "--json-schema", json.dumps(SCHEMA),
     ]
+    # The CLI would replace "@path" in an email with that local file's contents.
+    text = text.replace("@", "(at)")
     with tempfile.TemporaryDirectory() as folder:
         result = subprocess.run(
             command, input=text, capture_output=True, text=True, cwd=folder,
@@ -113,6 +116,12 @@ def to_cell(values, text, has_attachment):
     return " / ".join(cells) or missing
 
 
+def csv_safe(cell):
+    """Stop spreadsheets from running a cell as a formula; keep phone numbers."""
+    is_phone = re.fullmatch(r"\+[\d +()./-]+", cell)
+    return "'" + cell if cell.startswith(("=", "+", "-", "@")) and not is_phone else cell
+
+
 def extract_row(path):
     text, has_attachment = read_email(path)
     answer = ask_claude(text)
@@ -133,7 +142,7 @@ def main():
                 print(f"{path.name}: {error!r}", file=sys.stderr)
                 row = [f"ERROR: {path.name}"] + ["ERROR"] * (len(FIELDS) - 1)
                 failed = True
-            writer.writerow(row)
+            writer.writerow([csv_safe(cell) for cell in row])
             file.flush()  # keep finished rows if the script is interrupted
             rows.append(row)
 

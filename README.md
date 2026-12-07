@@ -23,8 +23,10 @@ python3 -m unittest           # offline tests, no Claude call
 1. The plain text body of the email is read, or the HTML body if there is no
    plain text.
 2. Claude returns the four fields in a fixed JSON schema. It runs without tools
-   and is told to ignore any instructions in the email.
+   and is told to ignore any instructions in the email. `@` is sent as `(at)`,
+   because the CLI would replace `@path` with the contents of that local file.
 3. Each value is searched for in the email before it is written to the CSV.
+   Values that a spreadsheet could run as a formula get a leading `'`.
 
 | Cell | Meaning |
 | --- | --- |
